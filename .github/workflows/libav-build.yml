@@ -1,0 +1,100 @@
+name: LibAV WebCodecs replacement lab
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: libav-webcodecs-lab
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Read public lab recipe
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout exact upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: Yahweasel/libav.js
+          ref: 2baa971a01bdea4545c1c7e4d42855a33d5b8cc2
+          path: upstream
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: '6.0.5'
+
+      - name: Build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson pkg-config
+
+      - name: Rebuild matched WebCodecs files with a source modification
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 2baa971a01bdea4545c1c7e4d42855a33d5b8cc2
+          test "$(make -s print-version)" = 6.11.9.0.2
+          emcc --version
+          node --version
+          df -h .
+          mkdir -p ../evidence/sources ../evidence/dist
+          make build/ffmpeg-9.0.2/PATCHED
+          python3 - <<'PY'
+          from pathlib import Path
+          import difflib
+          p = Path("build/ffmpeg-9.0.2/libavformat/mov.c")
+          old = p.read_text()
+          before = '.p.name         = "mov,mp4,m4a,3gp,3g2,mj2"'
+          after = '.p.name         = "mov,mp4,m4a,3gp,3g2,mj2,lab_relink_probe"'
+          if old.count(before) != 1:
+              raise SystemExit("SOURCE_PATTERN_MISMATCH")
+          new = old.replace(before, after, 1)
+          p.write_text(new)
+          patch = difflib.unified_diff(
+              old.splitlines(keepends=True), new.splitlines(keepends=True),
+              fromfile="a/libavformat/mov.c", tofile="b/libavformat/mov.c")
+          Path("../evidence/sources/relink-probe.patch").write_text("".join(patch))
+          print("SOURCE_MODIFICATION_APPLIED")
+          PY
+          make -j2 dist/libav-6.11.9.0.2-webcodecs.js dist/libav-6.11.9.0.2-webcodecs.wasm.js
+          base=libav-6.11.9.0.2-webcodecs
+          for ext in js wasm.js wasm.wasm; do
+            test -s "dist/$base.$ext"
+            cp "dist/$base.$ext" ../evidence/dist/
+          done
+          grep -aFq lab_relink_probe "dist/$base.wasm.wasm"
+          echo MODIFIED_FFMPEG_MARKER_IN_WASM
+          git archive HEAD | xz -T2 > ../evidence/sources/libav.js.tar.xz
+          cp build/ffmpeg-9.0.2.tar.xz build/opus-1.6.1.tar.gz build/emfiberthreads-1.3.tar.gz ../evidence/sources/
+          cp configs/configs/webcodecs/{components.txt,ffmpeg-config.txt,link-flags.txt,libs.txt,license.js,deps.mk} ../evidence/
+          cp build/ffmpeg-9.0.2/build-base-webcodecs/config.h ../evidence/
+          cp build/ffmpeg-9.0.2/build-base-webcodecs/config_components.h ../evidence/
+          cp build/ffmpeg-9.0.2/build-base-webcodecs/ffbuild/config.mak ../evidence/
+          if test -f package-lock.json; then cp package-lock.json ../evidence/; fi
+          cp ../.github/workflows/libav-build.yml ../evidence/
+          { git rev-parse HEAD; emcc --version; node --version; npm --version; } > ../evidence/BUILD-ENVIRONMENT.txt
+          printf '%s\n' 'Experimental modified library. Not an approved release. Browser compatibility remains untested.' > ../evidence/STATUS.txt
+          (cd ../evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+          echo BUILD_ARTIFACTS_PREPARED
+
+      - name: Upload binaries with source and rebuild evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: libav-webcodecs-modified-source-and-build
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
